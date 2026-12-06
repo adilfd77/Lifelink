@@ -4,10 +4,35 @@ const admin = require('firebase-admin');
 
 let ready = false;
 
-/** Loads the service-account credentials from base64 env, or from a file. */
+/** Accepts the service account as raw JSON OR as base64 of that JSON. */
+function parseServiceAccount(value) {
+  const v = String(value).trim().replace(/^["']|["']$/g, '');
+  let json;
+  if (v.startsWith('{')) {
+    json = v; // raw JSON pasted directly
+  } else {
+    json = Buffer.from(v.replace(/\s+/g, ''), 'base64').toString('utf8');
+  }
+  let account;
+  try {
+    account = JSON.parse(json);
+  } catch (_) {
+    throw new Error(
+      'FIREBASE_SERVICE_ACCOUNT_B64 is not valid. It must be the base64 text of ' +
+      'serviceAccountKey.json (it starts with "ew" or "eyJ") or the raw JSON.'
+    );
+  }
+  if (typeof account.private_key === 'string') {
+    // Some hosts turn the "\n" in the key into real text; normalise it.
+    account.private_key = account.private_key.replace(/\\n/g, '\n');
+  }
+  return account;
+}
+
+/** Loads the service-account credentials from env (Render), or from a file (your PC). */
 function loadServiceAccount() {
   const b64 = process.env.FIREBASE_SERVICE_ACCOUNT_B64;
-  if (b64) return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+  if (b64 && b64.trim()) return parseServiceAccount(b64);
   const keyPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
   if (!keyPath) return null;
   const full = path.resolve(keyPath);

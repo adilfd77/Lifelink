@@ -48,11 +48,17 @@ async function requestOtp(email, purpose) {
   await ref.set({
     hash: hashCode(code, email), expiresAt: Date.now() + TTL_MS, attempts: 0, sentAt: Date.now(),
   });
-  await sendMail(
-    email,
-    SUBJECTS[purpose],
-    `Your LifeLink code is ${code}.\n\nIt expires in 10 minutes. If you did not ask for it, ignore this e-mail.`
-  );
+  try {
+    await sendMail(
+      email,
+      SUBJECTS[purpose],
+      `Your LifeLink code is ${code}.\n\nIt expires in 10 minutes. If you did not ask for it, ignore this e-mail.`
+    );
+  } catch (e) {
+    // The e-mail never left: free the 1-minute lock so "Resend code" works at once.
+    await ref.delete().catch(() => {});
+    throw e;
+  }
 }
 
 /** Checks (and consumes) a code. Throws when wrong, expired or used too often. */

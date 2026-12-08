@@ -11,6 +11,8 @@ function createApp({ corsOrigins = [] } = {}) {
   app.set('trust proxy', 1); // behind a reverse proxy / cloud load balancer
   app.use(helmet());
   app.use(cors(corsOrigins.length ? { origin: corsOrigins } : {}));
+  // Document uploads are base64 JSON (up to ~700 KB of file): own, larger limit for that route only.
+  app.post('/api/requests/:id/documents', express.json({ limit: '1.3mb' }));
   app.use(express.json({ limit: '50kb' }));
   app.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 600, standardHeaders: true, legacyHeaders: false }));
 
@@ -21,7 +23,7 @@ function createApp({ corsOrigins = [] } = {}) {
   app.use('/api/donors', require('./routes/donors')());
   app.use('/api/requests', require('./routes/requests')());
   app.use('/api/notifications', require('./routes/notifications')());
-  app.use('/api/notifications', require('./routes/notifications')());
+  app.use('/api/verifications', require('./routes/verifications')());
   app.use('/api/chat', require('./routes/chat')());
   app.use('/api/admin', require('./routes/admin')());
 

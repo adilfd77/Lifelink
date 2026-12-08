@@ -41,6 +41,10 @@ async function deleteUserEverywhere(uid, { deleteLogin = true } = {}) {
   await d.recursiveDelete(d.collection('users').doc(uid));
   await d.collection('users_private').doc(uid).delete();
   if (priv && priv.cnic) await d.collection('cnic_index').doc(cnicKey(priv.cnic)).delete();
+  for (const name of ['request_documents', 'blood_request_verifications']) {
+    const own = await d.collection(name).where('patientId', '==', uid).get();
+    await Promise.all(own.docs.map((x) => x.ref.delete()));
+  }
   const notes = await d.collection('notifications').where('userId', '==', uid).get();
   await Promise.all(notes.docs.map((n) => n.ref.delete()));
   if (deleteLogin) {

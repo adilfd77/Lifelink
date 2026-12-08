@@ -6,6 +6,8 @@ const { inCoolingPeriod, COOLING_DAYS } = require('../domain/eligibility');
 const { requireUser, wrap } = require('../middleware/auth');
 const users = require('../services/users');
 const { notify, notifyMany } = require('../services/notify');
+const { alertDonors } = require('../services/donorAlerts');
+const { listAdminIds, findDuplicates, computeFlags } = require('../services/verification');
 const { db, admin } = require('../config/firebase');
 
 const DAY_MS = 86400000;
@@ -43,24 +45,6 @@ module.exports = function requestsRouter() {
     createdAt: new Date().toISOString(),
   });
 
-  /** Alerts every eligible, compatible, rested donor of the same city. */
-  async function alertDonors(doc, sos) {
-    const donors = await users.listDonors();
-    const ids = donors
-      .filter((d) => d.uid !== doc.patientId)
-      .filter((d) => d.isEligible === true && d.isAvailable !== false && d.isActive !== false)
-      .filter((d) => !inCoolingPeriod(d.lastDonationDate))
-      .filter((d) => isCompatible(d.bloodGroup, doc.bloodGroup))
-      .filter((d) => String(d.city || '').trim().toLowerCase() === doc.city.trim().toLowerCase())
-      .map((d) => d.uid);
-    await notifyMany(
-      ids,
-      sos ? `Emergency SOS: ${doc.bloodGroup} needed` : `Blood request: ${doc.bloodGroup} needed`,
-      `${doc.unitsRequired} unit(s) at ${doc.hospitalName}, ${doc.city}.`,
-      { type: sos ? 'sos' : 'request', refId: doc.requestId }
-    );
-  }
-
   r.post('/', requireUser('patient'), wrap(async (req, res) => {
     const v = validateRequest(req.body);
     const id = requests().doc().id;
@@ -75,17 +59,164 @@ module.exports = function requestsRouter() {
     res.status(201).json({ id });
   }));
 
+  const verifications = () => db().collection('blood_request_verifications');
+  const documents = () => db().collection('request_documents');
+  const stamp = (by, role, action, note = '') => ({ at: new Date().toISOString(), by, role, action, note });
+
+  // SOS step 1 + 3: the patient submits the request; the system checks the
+  // fields and looks for duplicates. Donors are NOT alerted until an admin
+  // verifies the request (see routes/verifications.js).
   r.post('/sos', requireUser('patient'), wrap(async (req, res) => {
     const v = validateSos(req.body);
     const id = requests().doc().id;
+    const verificationId = verifications().doc().id;
+    const base = baseDoc(id, req.auth.uid, v, req.user.fullName);
+    const duplicates = await findDuplicates(req.auth.uid, base);
+    const flags = computeFlags({
+      duplicates, unitsRequired: v.unitsRequired, city: v.city, patientCity: req.user.city,
+    });
     const doc = {
-      ...baseDoc(id, req.auth.uid, v, req.user.fullName),
+      ...base,
       emergencyLevel: 'CRITICAL_SOS',
       isEmergency: true,
+      verificationStatus: 'pending',
+      verificationId,
+      verificationNote: '',
+      documentCount: 0,
+      duplicateFlag: duplicates.length > 0,
+      duplicateOf: duplicates,
     };
-    await requests().doc(id).set(doc);
-    await alertDonors(doc, true);
-    res.status(201).json({ id });
+    const verification = {
+      verificationId,
+      requestId: id,
+      patientId: req.auth.uid,
+      patientName: doc.patientName,
+      patientPhone: v.contactPhone,
+      bloodGroup: v.bloodGroup,
+      unitsRequired: v.unitsRequired,
+      hospitalName: v.hospitalName,
+      city: v.city,
+      status: 'pending', // pending | verified | rejected | more_info_required
+      documents: [],
+      documentCount: 0,
+      documentUrl: null,
+      duplicateFlag: duplicates.length > 0,
+      duplicateOf: duplicates,
+      flags,
+      reviewedBy: null,
+      reviewDate: null,
+      rejectionReason: null,
+      createdAt: doc.createdAt,
+      history: [stamp(req.auth.uid, 'patient', 'submitted')],
+    };
+    const batch = db().batch();
+    batch.set(requests().doc(id), doc);
+    batch.set(verifications().doc(verificationId), verification);
+    await batch.commit();
+    res.status(201).json({ id, verificationId, verificationStatus: 'pending', duplicateFlag: doc.duplicateFlag });
+  }));
+
+  // SOS step 2: supporting documents (PDF / JPG / PNG, private, stored server-side).
+  const DOC_TYPES = ['prescription', 'requisition', 'hospital_request', 'medical_report', 'other'];
+  const MAX_BYTES = 700000; // keeps one Firestore document under its 1 MiB limit
+  const MAX_DOCS = 5;
+  const MAGIC = {
+    'application/pdf': (b) => b.slice(0, 4).toString('latin1') === '%PDF',
+    'image/jpeg': (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+    'image/png': (b) => b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+  };
+
+  r.post('/:id/documents', requireUser('patient'), wrap(async (req, res) => {
+    const { fileName, mimeType, dataBase64, docType } = req.body || {};
+    const name = typeof fileName === 'string' ? fileName.trim().slice(0, 120) : '';
+    if (!name) throw new ApiError(400, 'File name is missing.', 'validation');
+    if (!MAGIC[mimeType]) throw new ApiError(400, 'Only PDF, JPG or PNG files are accepted.', 'validation');
+    if (typeof dataBase64 !== 'string' || !dataBase64) throw new ApiError(400, 'The file is empty.', 'validation');
+    const buf = Buffer.from(dataBase64.replace(/^data:[^,]*,/, ''), 'base64');
+    if (buf.length === 0) throw new ApiError(400, 'The file is empty.', 'validation');
+    if (buf.length > MAX_BYTES) {
+      throw new ApiError(400, `File is too large (max ${Math.round(MAX_BYTES / 1000)} KB). Use a smaller file or a photo.`, 'validation');
+    }
+    if (!MAGIC[mimeType](buf)) throw new ApiError(400, 'The file content does not match its type.', 'validation');
+    const type = DOC_TYPES.includes(docType) ? docType : 'other';
+
+    const reqRef = requests().doc(req.params.id);
+    const snap = await reqRef.get();
+    if (!snap.exists) throw new ApiError(404, 'Request not found.', 'not-found');
+    const cur = snap.data();
+    if (cur.patientId !== req.auth.uid || cur.isEmergency !== true || !cur.verificationId) {
+      throw new ApiError(403, 'You cannot add documents to this request.', 'forbidden');
+    }
+    if (!['pending', 'more_info_required'].includes(cur.verificationStatus)) {
+      throw new ApiError(409, 'This request has already been reviewed.', 'closed');
+    }
+    if ((cur.documentCount || 0) >= MAX_DOCS) {
+      throw new ApiError(409, `You can attach up to ${MAX_DOCS} documents.`, 'validation');
+    }
+
+    const docId = documents().doc().id;
+    const meta = {
+      docId, fileName: name, mimeType, size: buf.length, docType: type, uploadedAt: new Date().toISOString(),
+    };
+    const batch = db().batch();
+    batch.set(documents().doc(docId), {
+      ...meta, requestId: cur.requestId, patientId: req.auth.uid, dataBase64: buf.toString('base64'),
+    });
+    batch.update(verifications().doc(cur.verificationId), {
+      documents: admin.firestore.FieldValue.arrayUnion(meta),
+      documentCount: admin.firestore.FieldValue.increment(1),
+      documentUrl: `/api/verifications/documents/${docId}`,
+      history: admin.firestore.FieldValue.arrayUnion(stamp(req.auth.uid, 'patient', 'document_added', name)),
+    });
+    batch.update(reqRef, { documentCount: admin.firestore.FieldValue.increment(1) });
+    await batch.commit();
+
+    if ((cur.documentCount || 0) === 0 && cur.verificationStatus === 'pending') {
+      await notifyMany(await listAdminIds(), 'SOS request ready for review',
+        `${cur.bloodGroup}, ${cur.unitsRequired} unit(s) at ${cur.hospitalName} has a supporting document.`,
+        { type: 'verification', refId: cur.requestId });
+    }
+    res.status(201).json({ docId, fileName: name, size: buf.length });
+  }));
+
+  // The patient's own view of the verification case (documents, status, reviewer message).
+  r.get('/:id/verification', requireUser('patient'), wrap(async (req, res) => {
+    const snap = await requests().doc(req.params.id).get();
+    if (!snap.exists) throw new ApiError(404, 'Request not found.', 'not-found');
+    const cur = snap.data();
+    if (cur.patientId !== req.auth.uid) throw new ApiError(403, 'This is not your request.', 'forbidden');
+    if (!cur.verificationId) return res.json({ status: 'verified', documents: [], history: [] });
+    const v = (await verifications().doc(cur.verificationId).get()).data() || {};
+    res.json({
+      status: v.status,
+      documents: v.documents || [],
+      rejectionReason: v.rejectionReason || null,
+      moreInfoMessage: v.moreInfoMessage || null,
+      duplicateFlag: v.duplicateFlag === true,
+      history: (v.history || []).map((h) => ({ at: h.at, role: h.role, action: h.action, note: h.note || '' })),
+    });
+  }));
+
+  // The patient answers "More information required" and sends the request back for review.
+  r.post('/:id/resubmit', requireUser('patient'), wrap(async (req, res) => {
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
+    const { after } = await mutate(req.params.id, (cur) => {
+      if (cur.patientId !== req.auth.uid || cur.isEmergency !== true) {
+        throw new ApiError(403, 'You cannot change this request.', 'forbidden');
+      }
+      if (cur.verificationStatus !== 'more_info_required') {
+        throw new ApiError(409, 'This request is not waiting for more information.', 'closed');
+      }
+      return { verificationStatus: 'pending', verificationNote: '' };
+    });
+    await verifications().doc(after.verificationId).update({
+      status: 'pending',
+      history: admin.firestore.FieldValue.arrayUnion(stamp(req.auth.uid, 'patient', 'resubmitted', note)),
+    });
+    await notifyMany(await listAdminIds(), 'SOS request updated',
+      `${after.patientName} sent more information for the ${after.bloodGroup} request.`,
+      { type: 'verification', refId: after.requestId });
+    res.json({ id: req.params.id, verificationStatus: 'pending' });
   }));
 
   r.post('/:id/accept', requireUser('donor'), wrap(async (req, res) => {
@@ -100,6 +231,9 @@ module.exports = function requestsRouter() {
     const { after } = await mutate(req.params.id, (cur) => {
       if (['fulfilled', 'cancelled'].includes(cur.status)) {
         throw new ApiError(409, `This request is already ${cur.status}.`, 'closed');
+      }
+      if (cur.isEmergency === true && cur.verificationStatus && cur.verificationStatus !== 'verified') {
+        throw new ApiError(403, 'This SOS is still waiting for verification.', 'not-verified');
       }
       if (!isCompatible(donor.bloodGroup, cur.bloodGroup)) {
         throw new ApiError(403, `Blood group ${donor.bloodGroup} cannot donate to ${cur.bloodGroup}.`, 'incompatible');

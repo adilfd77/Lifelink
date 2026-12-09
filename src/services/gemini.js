@@ -49,18 +49,22 @@ function buildSystemText(facts) {
   return `${SYSTEM_PROMPT}\n\nApp facts (trusted):\n${lines.join('\n') || 'none'}`;
 }
 
-/** One HTTP call to one model. Network problems become ApiErrors. */
+/** One HTTP call to one model. Returns { res } or { error } (never throws), so the next model can be tried. */
+const ATTEMPT_MS = 25000; // one model gets 25 s
+const TOTAL_MS = 55000;   // the whole question gets 55 s (the app waits up to 75 s)
+
 async function post(model, key, body) {
   try {
-    return await fetch(`${BASE}/${encodeURIComponent(model)}:generateContent`, {
+    const res = await fetch(`${BASE}/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(ATTEMPT_MS),
     });
+    return { res };
   } catch (e) {
-    console.error(`Gemini ${model}: no answer (${e.name}: ${e.message})`);
-    throw new ApiError(504, 'The AI assistant did not respond in time.', 'ai-timeout');
+    console.error(`Gemini ${model}: no answer (${e.name}: ${e.message}${e.cause ? ' / ' + (e.cause.code || e.cause.message) : ''})`);
+    return { error: e };
   }
 }
 
@@ -73,19 +77,25 @@ async function askGemini({ history, facts }) {
     systemInstruction: { parts: [{ text: buildSystemText(facts) }] },
     contents: history.map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
     // "low" thinking = much faster answers for a simple Q&A bot.
-    generationConfig: { temperature: 0.4, maxOutputTokens: 700, thinkingConfig: { thinkingLevel: 'low' } },
+    generationConfig: { temperature: 0.3, maxOutputTokens: 1024, thinkingConfig: { thinkingLevel: 'low' } },
   };
 
   const started = Date.now();
   let lastStatus = 0;
+  let timedOut = false;
   for (const model of modelList()) {
-    if (Date.now() - started > 18000) break; // keep the app from waiting too long
-    let res = await post(model, key, body);
+    if (Date.now() - started > TOTAL_MS) break;
+    let r = await post(model, key, body);
+    if (r.error) { timedOut = true; continue; } // timeout / network: try the next model
+
+    let res = r.res;
     if (res.status === 400) {
       // Some models reject thinkingLevel: retry once without it.
       const plain = { ...body, generationConfig: { ...body.generationConfig } };
       delete plain.generationConfig.thinkingConfig;
-      res = await post(model, key, plain);
+      r = await post(model, key, plain);
+      if (r.error) { timedOut = true; continue; }
+      res = r.res;
     }
     lastStatus = res.status;
     if (res.status === 404) {
@@ -96,6 +106,10 @@ async function askGemini({ history, facts }) {
     if (res.status === 401 || res.status === 403) {
       console.error('Gemini rejected the API key:', res.status, (await res.text()).slice(0, 200));
       throw new ApiError(503, 'The AI assistant is not configured correctly on the server.', 'ai-not-configured');
+    }
+    if (res.status >= 500) {
+      console.error(`Gemini ${model} is overloaded (${res.status}) - trying the next one`);
+      continue;
     }
     if (!res.ok) {
       console.error(`Gemini ${model} error`, res.status, (await res.text()).slice(0, 300));
@@ -112,7 +126,8 @@ async function askGemini({ history, facts }) {
     console.log(`Gemini ${model} answered in ${Date.now() - started} ms`);
     return text;
   }
-  console.error('No Gemini model worked, last status', lastStatus, 'models', modelList().join(','));
+  console.error('No Gemini model worked, last status', lastStatus, 'timedOut', timedOut, 'models', modelList().join(','));
+  if (timedOut) throw new ApiError(504, 'The AI assistant did not respond in time. Please try again.', 'ai-timeout');
   throw new ApiError(503, 'The AI model is not available. Update GEMINI_MODEL on the server.', 'ai-model');
 }
 

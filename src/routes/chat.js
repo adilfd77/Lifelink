@@ -2,7 +2,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { ApiError } = require('../errors');
 const { requireUser, wrap } = require('../middleware/auth');
-const { askGemini } = require('../services/gemini');
+const { askAssistant } = require('../services/assistant');
 const users = require('../services/users');
 
 const MAX_MSG = 1000;
@@ -36,7 +36,9 @@ module.exports = function chatRouter() {
 
     // Facts come from the server's own database, never from the app.
     const u = req.user;
-    const donors = await users.listDonors();
+    // Only count donors when the question is about them (saves a slow database read).
+    const wantsCount = /donor|available|how many|count|stock/i.test(message);
+    const donors = wantsCount ? await users.listDonors() : null;
     const facts = {
       bloodGroup: u.bloodGroup,
       userType: u.userType,
@@ -44,10 +46,12 @@ module.exports = function chatRouter() {
       eligibilityChecked: u.eligibilityChecked === true,
       isEligible: u.isEligible === true,
       nextEligibleDate: u.nextEligibleDate || null,
-      donorCount: donors.filter((d) => d.isEligible === true && d.isAvailable !== false && d.isActive !== false).length,
+      donorCount: donors ? donors.filter((d) => d.isEligible === true && d.isAvailable !== false && d.isActive !== false).length : undefined,
     };
 
-    const reply = await askGemini({ history, facts });
+    const t0 = Date.now();
+    const reply = await askAssistant({ history, facts });
+    console.log(`chat answered in ${Date.now() - t0} ms`);
     res.json({ reply });
   }));
 

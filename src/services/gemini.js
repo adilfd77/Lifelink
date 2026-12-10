@@ -50,8 +50,8 @@ function buildSystemText(facts) {
 }
 
 /** One HTTP call to one model. Returns { res } or { error } (never throws), so the next model can be tried. */
-const ATTEMPT_MS = 25000; // one model gets 25 s
-const TOTAL_MS = 55000;   // the whole question gets 55 s (the app waits up to 75 s)
+const ATTEMPT_MS = 12000; // one model gets 12 s
+const TOTAL_MS = 30000;   // the whole question gets 30 s at most
 
 async function post(model, key, body) {
   try {
@@ -76,8 +76,8 @@ async function askGemini({ history, facts }) {
   const body = {
     systemInstruction: { parts: [{ text: buildSystemText(facts) }] },
     contents: history.map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
-    // "low" thinking = much faster answers for a simple Q&A bot.
-    generationConfig: { temperature: 0.3, maxOutputTokens: 1024, thinkingConfig: { thinkingLevel: 'low' } },
+    // "minimal" thinking = fastest answers for a simple Q&A bot.
+    generationConfig: { temperature: 0.3, maxOutputTokens: 600, thinkingConfig: { thinkingLevel: 'minimal' } },
   };
 
   const started = Date.now();
@@ -131,4 +131,4 @@ async function askGemini({ history, facts }) {
   throw new ApiError(503, 'The AI model is not available. Update GEMINI_MODEL on the server.', 'ai-model');
 }
 
-module.exports = { askGemini, modelList };
+module.exports = { askGemini, modelList, buildSystemText };

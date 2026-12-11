@@ -46,7 +46,7 @@ module.exports = function adminRouter() {
       },
       services: {
         email: Boolean(process.env.BREVO_API_KEY || (process.env.SMTP_USER && process.env.SMTP_PASS)),
-        ai: Boolean(process.env.GEMINI_API_KEY),
+        ai: Boolean(process.env.GROQ_API_KEY),
       },
       totals: { users: total, donors, patients, disabled, requests, openRequests: open },
     });

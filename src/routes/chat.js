@@ -2,7 +2,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { ApiError } = require('../errors');
 const { requireUser, wrap } = require('../middleware/auth');
-const { askAssistant } = require('../services/assistant');
+const { askGroq } = require('../services/groq');
 const users = require('../services/users');
 
 const MAX_MSG = 1000;
@@ -11,7 +11,7 @@ const MAX_TURNS = 10;
 module.exports = function chatRouter() {
   const r = express.Router();
 
-  // Protects your Gemini quota: 15 questions per minute per signed-in user.
+  // Protects your AI quota: 15 questions per minute per signed-in user.
   const limiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 15,
@@ -31,7 +31,7 @@ module.exports = function chatRouter() {
     const turns = raw
       .filter((m) => m && (m.role === 'user' || m.role === 'model') && typeof m.text === 'string' && m.text.trim())
       .map((m) => ({ role: m.role, text: m.text.trim().slice(0, 1500) }));
-    while (turns.length && turns[0].role !== 'user') turns.shift(); // Gemini wants to start with a user turn
+    while (turns.length && turns[0].role !== 'user') turns.shift(); // the model must start with a user turn
     const history = [...turns, { role: 'user', text: message }];
 
     // Facts come from the server's own database, never from the app.
@@ -50,7 +50,7 @@ module.exports = function chatRouter() {
     };
 
     const t0 = Date.now();
-    const reply = await askAssistant({ history, facts });
+    const reply = await askGroq({ history, facts });
     console.log(`chat answered in ${Date.now() - t0} ms`);
     res.json({ reply });
   }));

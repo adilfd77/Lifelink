@@ -12,7 +12,6 @@
     "pm2:logs": "pm2 logs lifelink-api",
     "create-admin": "node scripts/create-admin.js",
     "delete-test-users": "node scripts/delete-test-users.js",
-    "test-gemini": "node scripts/test-gemini.js",
     "test-ai": "node scripts/test-ai.js"
   },
   "engines": {

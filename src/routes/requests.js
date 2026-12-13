@@ -8,6 +8,7 @@ const users = require('../services/users');
 const { notify, notifyMany } = require('../services/notify');
 const { alertDonors } = require('../services/donorAlerts');
 const { listAdminIds, findDuplicates, computeFlags } = require('../services/verification');
+const { checkRequestDocuments } = require('../services/docCheck');
 const { db, admin } = require('../config/firebase');
 
 const DAY_MS = 86400000;
@@ -61,11 +62,11 @@ module.exports = function requestsRouter() {
 
   const verifications = () => db().collection('blood_request_verifications');
   const documents = () => db().collection('request_documents');
+  const FV = admin.firestore.FieldValue;
   const stamp = (by, role, action, note = '') => ({ at: new Date().toISOString(), by, role, action, note });
 
-  // SOS step 1 + 3: the patient submits the request; the system checks the
-  // fields and looks for duplicates. Donors are NOT alerted until an admin
-  // verifies the request (see routes/verifications.js).
+  // SOS step 1: the patient fills the form. The request is only a DRAFT: nobody sees it
+  // and no donor is alerted until the patient adds documents and presses "Submit request".
   r.post('/sos', requireUser('patient'), wrap(async (req, res) => {
     const v = validateSos(req.body);
     const id = requests().doc().id;
@@ -79,7 +80,7 @@ module.exports = function requestsRouter() {
       ...base,
       emergencyLevel: 'CRITICAL_SOS',
       isEmergency: true,
-      verificationStatus: 'pending',
+      verificationStatus: 'draft', // draft | checking | pending | more_info_required | verified | rejected
       verificationId,
       verificationNote: '',
       documentCount: 0,
@@ -96,35 +97,48 @@ module.exports = function requestsRouter() {
       unitsRequired: v.unitsRequired,
       hospitalName: v.hospitalName,
       city: v.city,
-      status: 'pending', // pending | verified | rejected | more_info_required
+      status: 'draft',
       documents: [],
       documentCount: 0,
       documentUrl: null,
       duplicateFlag: duplicates.length > 0,
       duplicateOf: duplicates,
       flags,
+      aiAttempts: 0,
+      aiReport: null,
       reviewedBy: null,
       reviewDate: null,
       rejectionReason: null,
       createdAt: doc.createdAt,
-      history: [stamp(req.auth.uid, 'patient', 'submitted')],
+      history: [stamp(req.auth.uid, 'patient', 'created')],
     };
     const batch = db().batch();
     batch.set(requests().doc(id), doc);
     batch.set(verifications().doc(verificationId), verification);
     await batch.commit();
-    res.status(201).json({ id, verificationId, verificationStatus: 'pending', duplicateFlag: doc.duplicateFlag });
+    res.status(201).json({ id, verificationId, verificationStatus: 'draft', duplicateFlag: doc.duplicateFlag });
   }));
 
   // SOS step 2: supporting documents (PDF / JPG / PNG, private, stored server-side).
   const DOC_TYPES = ['prescription', 'requisition', 'hospital_request', 'medical_report', 'other'];
   const MAX_BYTES = 700000; // keeps one Firestore document under its 1 MiB limit
-  const MAX_DOCS = 5;
+  const MAX_DOCS = 3;       // the AI vision model reads at most 3 images per check
+  const EDITABLE = ['draft', 'pending', 'more_info_required'];
   const MAGIC = {
     'application/pdf': (b) => b.slice(0, 4).toString('latin1') === '%PDF',
     'image/jpeg': (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
     'image/png': (b) => b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
   };
+
+  async function ownSos(req) {
+    const snap = await requests().doc(req.params.id).get();
+    if (!snap.exists) throw new ApiError(404, 'Request not found.', 'not-found');
+    const cur = snap.data();
+    if (cur.patientId !== req.auth.uid || cur.isEmergency !== true || !cur.verificationId) {
+      throw new ApiError(403, 'You cannot change this request.', 'forbidden');
+    }
+    return cur;
+  }
 
   r.post('/:id/documents', requireUser('patient'), wrap(async (req, res) => {
     const { fileName, mimeType, dataBase64, docType } = req.body || {};
@@ -140,18 +154,12 @@ module.exports = function requestsRouter() {
     if (!MAGIC[mimeType](buf)) throw new ApiError(400, 'The file content does not match its type.', 'validation');
     const type = DOC_TYPES.includes(docType) ? docType : 'other';
 
-    const reqRef = requests().doc(req.params.id);
-    const snap = await reqRef.get();
-    if (!snap.exists) throw new ApiError(404, 'Request not found.', 'not-found');
-    const cur = snap.data();
-    if (cur.patientId !== req.auth.uid || cur.isEmergency !== true || !cur.verificationId) {
-      throw new ApiError(403, 'You cannot add documents to this request.', 'forbidden');
-    }
-    if (!['pending', 'more_info_required'].includes(cur.verificationStatus)) {
-      throw new ApiError(409, 'This request has already been reviewed.', 'closed');
+    const cur = await ownSos(req);
+    if (!EDITABLE.includes(cur.verificationStatus)) {
+      throw new ApiError(409, 'This request can no longer be changed.', 'closed');
     }
     if ((cur.documentCount || 0) >= MAX_DOCS) {
-      throw new ApiError(409, `You can attach up to ${MAX_DOCS} documents.`, 'validation');
+      throw new ApiError(409, `You can attach up to ${MAX_DOCS} documents. Remove one first.`, 'validation');
     }
 
     const docId = documents().doc().id;
@@ -163,23 +171,41 @@ module.exports = function requestsRouter() {
       ...meta, requestId: cur.requestId, patientId: req.auth.uid, dataBase64: buf.toString('base64'),
     });
     batch.update(verifications().doc(cur.verificationId), {
-      documents: admin.firestore.FieldValue.arrayUnion(meta),
-      documentCount: admin.firestore.FieldValue.increment(1),
+      documents: FV.arrayUnion(meta),
+      documentCount: FV.increment(1),
       documentUrl: `/api/verifications/documents/${docId}`,
-      history: admin.firestore.FieldValue.arrayUnion(stamp(req.auth.uid, 'patient', 'document_added', name)),
+      history: FV.arrayUnion(stamp(req.auth.uid, 'patient', 'document_added', name)),
     });
-    batch.update(reqRef, { documentCount: admin.firestore.FieldValue.increment(1) });
+    batch.update(requests().doc(cur.requestId), { documentCount: FV.increment(1) });
     await batch.commit();
-
-    if ((cur.documentCount || 0) === 0 && cur.verificationStatus === 'pending') {
-      await notifyMany(await listAdminIds(), 'SOS request ready for review',
-        `${cur.bloodGroup}, ${cur.unitsRequired} unit(s) at ${cur.hospitalName} has a supporting document.`,
-        { type: 'verification', refId: cur.requestId });
-    }
     res.status(201).json({ docId, fileName: name, size: buf.length });
   }));
 
-  // The patient's own view of the verification case (documents, status, reviewer message).
+  r.delete('/:id/documents/:docId', requireUser('patient'), wrap(async (req, res) => {
+    const cur = await ownSos(req);
+    if (!EDITABLE.includes(cur.verificationStatus)) {
+      throw new ApiError(409, 'This request can no longer be changed.', 'closed');
+    }
+    const dRef = documents().doc(String(req.params.docId));
+    const d = await dRef.get();
+    if (!d.exists || d.data().requestId !== cur.requestId) throw new ApiError(404, 'Document not found.', 'not-found');
+    const vRef = verifications().doc(cur.verificationId);
+    const v = (await vRef.get()).data() || {};
+    const left = (v.documents || []).filter((m) => m.docId !== d.id);
+    const batch = db().batch();
+    batch.delete(dRef);
+    batch.update(vRef, {
+      documents: left,
+      documentCount: left.length,
+      documentUrl: left.length ? `/api/verifications/documents/${left[left.length - 1].docId}` : null,
+      history: FV.arrayUnion(stamp(req.auth.uid, 'patient', 'document_removed', d.data().fileName)),
+    });
+    batch.update(requests().doc(cur.requestId), { documentCount: left.length });
+    await batch.commit();
+    res.json({ ok: true, documentCount: left.length });
+  }));
+
+  // The patient's own view of the verification case.
   r.get('/:id/verification', requireUser('patient'), wrap(async (req, res) => {
     const snap = await requests().doc(req.params.id).get();
     if (!snap.exists) throw new ApiError(404, 'Request not found.', 'not-found');
@@ -193,31 +219,96 @@ module.exports = function requestsRouter() {
       rejectionReason: v.rejectionReason || null,
       moreInfoMessage: v.moreInfoMessage || null,
       duplicateFlag: v.duplicateFlag === true,
+      reviewedBy: v.reviewedBy || null,
       history: (v.history || []).map((h) => ({ at: h.at, role: h.role, action: h.action, note: h.note || '' })),
     });
   }));
 
-  // The patient answers "More information required" and sends the request back for review.
-  r.post('/:id/resubmit', requireUser('patient'), wrap(async (req, res) => {
+  // SOS step 3: "Submit request". The AI reads the documents; then the request is
+  // verified, sent back for more information, or handed to an administrator.
+  async function submitForReview(req, res) {
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
-    const { after } = await mutate(req.params.id, (cur) => {
-      if (cur.patientId !== req.auth.uid || cur.isEmergency !== true) {
-        throw new ApiError(403, 'You cannot change this request.', 'forbidden');
+    const reqRef = requests().doc(req.params.id);
+
+    const cur = await db().runTransaction(async (tx) => {
+      const s = await tx.get(reqRef);
+      if (!s.exists) throw new ApiError(404, 'Request not found.', 'not-found');
+      const c = s.data();
+      if (c.patientId !== req.auth.uid || c.isEmergency !== true || !c.verificationId) {
+        throw new ApiError(403, 'You cannot submit this request.', 'forbidden');
       }
-      if (cur.verificationStatus !== 'more_info_required') {
-        throw new ApiError(409, 'This request is not waiting for more information.', 'closed');
+      const stale = c.verificationStatus === 'checking'
+        && Date.now() - new Date(c.checkingAt || 0).getTime() > 180000; // a check that died
+      if (!['draft', 'more_info_required'].includes(c.verificationStatus) && !stale) {
+        throw new ApiError(409, 'This request was already submitted.', 'closed');
       }
-      return { verificationStatus: 'pending', verificationNote: '' };
+      if (!(c.documentCount > 0)) throw new ApiError(400, 'Add at least one document before submitting.', 'validation');
+      tx.update(reqRef, { verificationStatus: 'checking', checkingAt: new Date().toISOString(), verificationNote: '' });
+      return c;
     });
-    await verifications().doc(after.verificationId).update({
-      status: 'pending',
-      history: admin.firestore.FieldValue.arrayUnion(stamp(req.auth.uid, 'patient', 'resubmitted', note)),
-    });
-    await notifyMany(await listAdminIds(), 'SOS request updated',
-      `${after.patientName} sent more information for the ${after.bloodGroup} request.`,
-      { type: 'verification', refId: after.requestId });
-    res.json({ id: req.params.id, verificationStatus: 'pending' });
-  }));
+
+    const vRef = verifications().doc(cur.verificationId);
+    const vData = (await vRef.get()).data() || {};
+    let activeDuplicate = false;
+    if ((cur.duplicateOf || []).length) {
+      const dups = await Promise.all(cur.duplicateOf.slice(0, 10).map((i) => requests().doc(i).get()));
+      activeDuplicate = dups.some((d) => d.exists
+        && ['pending', 'accepted'].includes(d.data().status)
+        && ['verified', 'pending', 'checking'].includes(d.data().verificationStatus || 'verified'));
+    }
+
+    let result;
+    try {
+      result = await checkRequestDocuments(cur, { attempts: vData.aiAttempts || 0, activeDuplicate });
+    } catch (e) {
+      console.error('Document check crashed:', e.message);
+      result = { decision: 'needs_admin', message: 'An administrator will review your documents.', report: null };
+    }
+
+    const verdict = { verified: 'verified', more_info_required: 'more_info_required', needs_admin: 'pending' }[result.decision];
+    const now = new Date().toISOString();
+    const events = [stamp(req.auth.uid, 'patient', 'submitted', note)];
+    events.push(stamp('ai', 'ai', `ai_${result.decision}`, result.report?.summary || result.message));
+
+    const vPatch = {
+      status: verdict,
+      aiAttempts: FV.increment(1),
+      aiReport: result.report || null,
+      history: FV.arrayUnion(...events),
+    };
+    const rPatch = {
+      verificationStatus: verdict,
+      verificationNote: verdict === 'verified' ? '' : result.message,
+      checkingAt: FV.delete(),
+    };
+    if (verdict === 'verified') {
+      Object.assign(vPatch, { reviewedBy: 'ai', reviewDate: now, rejectionReason: null, moreInfoMessage: null });
+      rPatch.aiVerified = true;
+    }
+    if (verdict === 'more_info_required') vPatch.moreInfoMessage = result.message;
+    const batch = db().batch();
+    batch.update(vRef, vPatch);
+    batch.update(reqRef, rPatch);
+    await batch.commit();
+
+    if (verdict === 'verified') {
+      await notify(cur.patientId, 'Your SOS request was verified', 'Donors are being notified now.',
+        { type: 'verification', refId: cur.requestId });
+      await alertDonors({ ...cur, verificationStatus: 'verified' }, true);
+    } else if (verdict === 'more_info_required') {
+      await notify(cur.patientId, 'More information needed for your SOS', result.message,
+        { type: 'verification', refId: cur.requestId });
+    } else {
+      await notify(cur.patientId, 'Your SOS is waiting for review', 'An administrator will check your documents.',
+        { type: 'verification', refId: cur.requestId });
+      await notifyMany(await listAdminIds(), 'SOS request needs your review',
+        `${cur.bloodGroup}, ${cur.unitsRequired} unit(s) at ${cur.hospitalName}.`,
+        { type: 'verification', refId: cur.requestId });
+    }
+    res.json({ status: verdict, message: result.message, confidence: result.report?.confidence ?? null });
+  }
+  r.post('/:id/submit', requireUser('patient'), wrap(submitForReview));
+  r.post('/:id/resubmit', requireUser('patient'), wrap(submitForReview)); // older app versions
 
   r.post('/:id/accept', requireUser('donor'), wrap(async (req, res) => {
     const donor = req.user;

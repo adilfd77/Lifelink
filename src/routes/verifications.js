@@ -9,7 +9,8 @@ const STATUSES = ['pending', 'verified', 'rejected', 'more_info_required'];
 const LABEL = { verified: 'Verified', rejected: 'Rejected', more_info_required: 'More information required' };
 
 /**
- * SOS verification (admin side).
+ * SOS verification (admin side). The AI checks first (routes/requests.js, services/docCheck.js);
+ * administrators handle cases the AI could not decide, and can reverse an AI approval.
  *   GET  /api/verifications?status=pending   list (admin)
  *   GET  /api/verifications/counts           numbers per status (admin)
  *   GET  /api/verifications/:id              one case with possible duplicates (admin)
@@ -40,6 +41,7 @@ module.exports = function verificationsRouter() {
     }
     const snap = await q.limit(200).get();
     const items = snap.docs.map((d) => d.data())
+      .filter((v) => v.status !== 'draft') // drafts are not submitted yet
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     res.json({ items });
   }));
@@ -93,7 +95,9 @@ module.exports = function verificationsRouter() {
       const vs = await tx.get(vRef);
       if (!vs.exists) throw new ApiError(404, 'Case not found.', 'not-found');
       const cur = vs.data();
-      if (cur.status !== 'pending') {
+      // An administrator decides pending cases, and may also reverse an approval the AI gave.
+      const revokeAi = cur.status === 'verified' && cur.reviewedBy === 'ai' && decision === 'rejected';
+      if (cur.status !== 'pending' && !revokeAi) {
         throw new ApiError(409, `This case is already "${LABEL[cur.status] || cur.status}" or waiting for the patient.`, 'closed');
       }
       if (decision === 'verified' && !(cur.documentCount > 0)) {

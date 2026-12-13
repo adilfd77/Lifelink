@@ -8,7 +8,6 @@ const users = require('../services/users');
 const { notify, notifyMany } = require('../services/notify');
 const { alertDonors } = require('../services/donorAlerts');
 const { listAdminIds, findDuplicates, computeFlags } = require('../services/verification');
-const { checkRequestDocuments } = require('../services/docCheck');
 const { db, admin } = require('../config/firebase');
 
 const DAY_MS = 86400000;
@@ -224,12 +223,8 @@ module.exports = function requestsRouter() {
     });
   }));
 
-  // SOS step 3: "Submit request". The AI reads the documents; then the request is
-  // verified, sent back for more information, or handed to an administrator.
-  // The AI document check is OFF by default (administrators approve every SOS).
-  // Next semester set AI_VERIFY_MODE=auto (AI verifies clear cases) or =assist (AI advises).
-  const aiOn = () => ['auto', 'assist'].includes(String(process.env.AI_VERIFY_MODE || 'off').toLowerCase());
-
+  // SOS step 3: "Submit request". The request goes to the administrators, who verify it.
+  // Donors are alerted only after an administrator approves (routes/verifications.js).
   async function submitForReview(req, res) {
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
     const reqRef = requests().doc(req.params.id);
@@ -241,78 +236,25 @@ module.exports = function requestsRouter() {
       if (c.patientId !== req.auth.uid || c.isEmergency !== true || !c.verificationId) {
         throw new ApiError(403, 'You cannot submit this request.', 'forbidden');
       }
-      const stale = c.verificationStatus === 'checking'
-        && Date.now() - new Date(c.checkingAt || 0).getTime() > 180000; // a check that died
-      if (!['draft', 'more_info_required'].includes(c.verificationStatus) && !stale) {
+      if (!['draft', 'more_info_required'].includes(c.verificationStatus)) {
         throw new ApiError(409, 'This request was already submitted.', 'closed');
       }
       if (!(c.documentCount > 0)) throw new ApiError(400, 'Add at least one document before submitting.', 'validation');
-      tx.update(reqRef, aiOn()
-        ? { verificationStatus: 'checking', checkingAt: new Date().toISOString(), verificationNote: '' }
-        : { verificationStatus: 'pending', verificationNote: '' });
+      tx.update(reqRef, { verificationStatus: 'pending', verificationNote: '' });
+      tx.update(verifications().doc(c.verificationId), {
+        status: 'pending',
+        moreInfoMessage: null,
+        history: FV.arrayUnion(stamp(req.auth.uid, 'patient', 'submitted', note)),
+      });
       return c;
     });
 
-    const vRef = verifications().doc(cur.verificationId);
-    const vData = (await vRef.get()).data() || {};
-    let activeDuplicate = false;
-    if ((cur.duplicateOf || []).length) {
-      const dups = await Promise.all(cur.duplicateOf.slice(0, 10).map((i) => requests().doc(i).get()));
-      activeDuplicate = dups.some((d) => d.exists
-        && ['pending', 'accepted'].includes(d.data().status)
-        && ['verified', 'pending', 'checking'].includes(d.data().verificationStatus || 'verified'));
-    }
-
-    let result;
-    if (!aiOn()) {
-      // This semester: no AI. The request goes straight to the administrators.
-      result = { decision: 'needs_admin', message: '', report: null, ai: false };
-    } else {
-      try {
-        result = { ...(await checkRequestDocuments(cur, { attempts: vData.aiAttempts || 0, activeDuplicate })), ai: true };
-      } catch (e) {
-        console.error('Document check crashed:', e.message);
-        result = { decision: 'needs_admin', message: 'An administrator will review your documents.', report: null, ai: true };
-      }
-    }
-
-    const verdict = { verified: 'verified', more_info_required: 'more_info_required', needs_admin: 'pending' }[result.decision];
-    const now = new Date().toISOString();
-    const events = [stamp(req.auth.uid, 'patient', 'submitted', note)];
-    if (result.ai) events.push(stamp('ai', 'ai', `ai_${result.decision}`, result.report?.summary || result.message));
-
-    const vPatch = { status: verdict, history: FV.arrayUnion(...events) };
-    if (result.ai) Object.assign(vPatch, { aiAttempts: FV.increment(1), aiReport: result.report || null });
-    const rPatch = {
-      verificationStatus: verdict,
-      verificationNote: verdict === 'verified' ? '' : result.message,
-      checkingAt: FV.delete(),
-    };
-    if (verdict === 'verified') {
-      Object.assign(vPatch, { reviewedBy: 'ai', reviewDate: now, rejectionReason: null, moreInfoMessage: null });
-      rPatch.aiVerified = true;
-    }
-    if (verdict === 'more_info_required') vPatch.moreInfoMessage = result.message;
-    const batch = db().batch();
-    batch.update(vRef, vPatch);
-    batch.update(reqRef, rPatch);
-    await batch.commit();
-
-    if (verdict === 'verified') {
-      await notify(cur.patientId, 'Your SOS request was verified', 'Donors are being notified now.',
-        { type: 'verification', refId: cur.requestId });
-      await alertDonors({ ...cur, verificationStatus: 'verified' }, true);
-    } else if (verdict === 'more_info_required') {
-      await notify(cur.patientId, 'More information needed for your SOS', result.message,
-        { type: 'verification', refId: cur.requestId });
-    } else {
-      await notify(cur.patientId, 'Your SOS is waiting for review', 'An administrator will check your documents.',
-        { type: 'verification', refId: cur.requestId });
-      await notifyMany(await listAdminIds(), 'SOS request needs your review',
-        `${cur.bloodGroup}, ${cur.unitsRequired} unit(s) at ${cur.hospitalName}.`,
-        { type: 'verification', refId: cur.requestId });
-    }
-    res.json({ status: verdict, message: result.message || 'Request submitted. An administrator will review it.', confidence: result.report?.confidence ?? null });
+    await notify(cur.patientId, 'Your SOS is waiting for review', 'An administrator will check your documents.',
+      { type: 'verification', refId: cur.requestId });
+    await notifyMany(await listAdminIds(), 'SOS request needs your review',
+      `${cur.bloodGroup}, ${cur.unitsRequired} unit(s) at ${cur.hospitalName}.`,
+      { type: 'verification', refId: cur.requestId });
+    res.json({ status: 'pending', message: 'Request submitted. An administrator will review it.' });
   }
   r.post('/:id/submit', requireUser('patient'), wrap(submitForReview));
   r.post('/:id/resubmit', requireUser('patient'), wrap(submitForReview)); // older app versions

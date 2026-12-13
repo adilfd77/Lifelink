@@ -226,6 +226,10 @@ module.exports = function requestsRouter() {
 
   // SOS step 3: "Submit request". The AI reads the documents; then the request is
   // verified, sent back for more information, or handed to an administrator.
+  // The AI document check is OFF by default (administrators approve every SOS).
+  // Next semester set AI_VERIFY_MODE=auto (AI verifies clear cases) or =assist (AI advises).
+  const aiOn = () => ['auto', 'assist'].includes(String(process.env.AI_VERIFY_MODE || 'off').toLowerCase());
+
   async function submitForReview(req, res) {
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
     const reqRef = requests().doc(req.params.id);
@@ -243,7 +247,9 @@ module.exports = function requestsRouter() {
         throw new ApiError(409, 'This request was already submitted.', 'closed');
       }
       if (!(c.documentCount > 0)) throw new ApiError(400, 'Add at least one document before submitting.', 'validation');
-      tx.update(reqRef, { verificationStatus: 'checking', checkingAt: new Date().toISOString(), verificationNote: '' });
+      tx.update(reqRef, aiOn()
+        ? { verificationStatus: 'checking', checkingAt: new Date().toISOString(), verificationNote: '' }
+        : { verificationStatus: 'pending', verificationNote: '' });
       return c;
     });
 
@@ -258,24 +264,25 @@ module.exports = function requestsRouter() {
     }
 
     let result;
-    try {
-      result = await checkRequestDocuments(cur, { attempts: vData.aiAttempts || 0, activeDuplicate });
-    } catch (e) {
-      console.error('Document check crashed:', e.message);
-      result = { decision: 'needs_admin', message: 'An administrator will review your documents.', report: null };
+    if (!aiOn()) {
+      // This semester: no AI. The request goes straight to the administrators.
+      result = { decision: 'needs_admin', message: '', report: null, ai: false };
+    } else {
+      try {
+        result = { ...(await checkRequestDocuments(cur, { attempts: vData.aiAttempts || 0, activeDuplicate })), ai: true };
+      } catch (e) {
+        console.error('Document check crashed:', e.message);
+        result = { decision: 'needs_admin', message: 'An administrator will review your documents.', report: null, ai: true };
+      }
     }
 
     const verdict = { verified: 'verified', more_info_required: 'more_info_required', needs_admin: 'pending' }[result.decision];
     const now = new Date().toISOString();
     const events = [stamp(req.auth.uid, 'patient', 'submitted', note)];
-    events.push(stamp('ai', 'ai', `ai_${result.decision}`, result.report?.summary || result.message));
+    if (result.ai) events.push(stamp('ai', 'ai', `ai_${result.decision}`, result.report?.summary || result.message));
 
-    const vPatch = {
-      status: verdict,
-      aiAttempts: FV.increment(1),
-      aiReport: result.report || null,
-      history: FV.arrayUnion(...events),
-    };
+    const vPatch = { status: verdict, history: FV.arrayUnion(...events) };
+    if (result.ai) Object.assign(vPatch, { aiAttempts: FV.increment(1), aiReport: result.report || null });
     const rPatch = {
       verificationStatus: verdict,
       verificationNote: verdict === 'verified' ? '' : result.message,
@@ -305,7 +312,7 @@ module.exports = function requestsRouter() {
         `${cur.bloodGroup}, ${cur.unitsRequired} unit(s) at ${cur.hospitalName}.`,
         { type: 'verification', refId: cur.requestId });
     }
-    res.json({ status: verdict, message: result.message, confidence: result.report?.confidence ?? null });
+    res.json({ status: verdict, message: result.message || 'Request submitted. An administrator will review it.', confidence: result.report?.confidence ?? null });
   }
   r.post('/:id/submit', requireUser('patient'), wrap(submitForReview));
   r.post('/:id/resubmit', requireUser('patient'), wrap(submitForReview)); // older app versions

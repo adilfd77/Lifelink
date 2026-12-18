@@ -1,3 +1,6 @@
+// Letters (any language) and spaces only, e.g. "Ali Khan" or an Urdu name.
+const NAME_RE = /^[\p{L}\p{M} ]+$/u;
+
 const { ApiError } = require('./errors');
 const { GROUPS, DISORDERS, isGroup } = require('./domain/bloodData');
 
@@ -22,6 +25,7 @@ const str = (v) => (typeof v === 'string' ? v.trim() : '');
 function validateRegister(body = {}) {
   const fullName = str(body.fullName);
   if (fullName.length < 2 || fullName.length > 80) throw bad('Enter your full name (2-80 characters).');
+  if (!NAME_RE.test(fullName)) throw bad('Your name can contain letters and spaces only.');
   const cnic = normalizeCnic(body.cnic);
   if (!cnic) throw bad('CNIC must be 13 digits.');
   const phone = normalizePhone(body.phone);
@@ -106,6 +110,7 @@ function validateProfilePatch(body = {}) {
   if (body.fullName !== undefined) {
     const n = str(body.fullName);
     if (n.length < 2 || n.length > 80) throw bad('Enter your full name (2-80 characters).');
+    if (!NAME_RE.test(n)) throw bad('Your name can contain letters and spaces only.');
     patch.fullName = n;
   }
   if (body.phone !== undefined) {
